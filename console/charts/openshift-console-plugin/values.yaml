@@ -36,7 +36,7 @@ plugin:
   jobs:
     patchConsoles:
       enabled: true
-      image: "registry.redhat.io/openshift4/ose-tools-rhel8@sha256:f1dacdae26a698e1ef485071e486c7b4c417988277043253826ee9442556549d"
+      image: "registry.redhat.io/openshift4/ose-tools-rhel8@sha256:349b6c0ba0a6c4ec25464851fed9991cdbccda2c2c9f1659f7b186271436f6e7"
       podSecurityContext:
         enabled: true
         runAsNonRoot: true
