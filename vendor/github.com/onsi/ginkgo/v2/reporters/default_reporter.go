@@ -11,11 +11,13 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/onsi/ginkgo/v2/formatter"
+	"github.com/onsi/ginkgo/v2/internal/planreport"
 	"github.com/onsi/ginkgo/v2/types"
 )
 
@@ -31,6 +33,7 @@ type DefaultReporter struct {
 	specDenoter  string
 	retryDenoter string
 	formatter    formatter.Formatter
+	fdHierarchy  []string
 
 	runningInParallel bool
 	lock              *sync.Mutex
@@ -38,7 +41,7 @@ type DefaultReporter struct {
 
 func NewDefaultReporterUnderTest(conf types.ReporterConfig, writer io.Writer) *DefaultReporter {
 	reporter := NewDefaultReporter(conf, writer)
-	reporter.formatter = formatter.New(formatter.ColorModePassthrough)
+	reporter.formatter.ColorMode = formatter.ColorModePassthrough
 
 	return reporter
 }
@@ -82,6 +85,8 @@ func (r *DefaultReporter) SuiteWillBegin(report types.Report) {
 		if report.SuiteConfig.ParallelTotal > 1 {
 			r.emit(r.f("- %d procs ", report.SuiteConfig.ParallelTotal))
 		}
+	} else if r.conf.FdOutput {
+		return
 	} else {
 		banner := r.f("Running Suite: %s - %s", report.SuiteDescription, report.SuitePath)
 		r.emitBlock(banner)
@@ -124,7 +129,7 @@ func (r *DefaultReporter) SuiteWillBegin(report types.Report) {
 
 func (r *DefaultReporter) SuiteDidEnd(report types.Report) {
 	failures := report.SpecReports.WithState(types.SpecStateFailureStates)
-	if len(failures) > 0 {
+	if !r.conf.FdOutput && len(failures) > 0 {
 		r.emitBlock("\n")
 		if len(failures) > 1 {
 			r.emitBlock(r.f("{{red}}{{bold}}Summarizing %d Failures:{{/}}", len(failures)))
@@ -192,8 +197,16 @@ func (r *DefaultReporter) SuiteDidEnd(report types.Report) {
 	}
 }
 
+// isPlanFailureReport is true of the node that writes the failed specs of a plan's suite for the CLI, which no output of the suite shows
+func (r *DefaultReporter) isPlanFailureReport(report types.SpecReport) bool {
+	return report.LeafNodeType.Is(types.NodeTypeReportAfterSuite) && report.LeafNodeLocation.CustomMessage == planreport.NodeLocation
+}
+
 func (r *DefaultReporter) WillRun(report types.SpecReport) {
 	v := r.conf.Verbosity()
+	if r.isPlanFailureReport(report) {
+		return
+	}
 	if v.LT(types.VerbosityLevelVerbose) || report.State.Is(types.SpecStatePending|types.SpecStateSkipped) || report.RunningInParallel {
 		return
 	}
@@ -219,6 +232,9 @@ func (r *DefaultReporter) wrapTextBlock(sectionName string, fn func()) {
 }
 
 func (r *DefaultReporter) DidRun(report types.SpecReport) {
+	if r.isPlanFailureReport(report) && !report.Failed() {
+		return
+	}
 	v := r.conf.Verbosity()
 	inParallel := report.RunningInParallel
 
@@ -227,6 +243,10 @@ func (r *DefaultReporter) DidRun(report types.SpecReport) {
 		return
 	}
 
+	if r.conf.FdOutput {
+		r.didRunFd(report)
+		return
+	}
 	header := r.specDenoter
 	if report.LeafNodeType.Is(types.NodeTypesForSuiteLevelNodes) {
 		header = fmt.Sprintf("[%s]", report.LeafNodeType)
@@ -240,7 +260,7 @@ func (r *DefaultReporter) DidRun(report types.SpecReport) {
 	var timeline types.Timeline
 	showTimeline := !timelineHasBeenStreaming && (v.GTE(types.VerbosityLevelVerbose) || report.Failed())
 	if showTimeline {
-		timeline = report.Timeline().WithoutHiddenReportEntries()
+		timeline = withoutWarnings(report.Timeline().WithoutHiddenReportEntries())
 		keepVeryVerboseSpecEvents := v.Is(types.VerbosityLevelVeryVerbose) ||
 			(v.Is(types.VerbosityLevelVerbose) && r.conf.ShowNodeEvents) ||
 			(report.Failed() && r.conf.ShowNodeEvents)
@@ -358,6 +378,51 @@ func (r *DefaultReporter) DidRun(report types.SpecReport) {
 	r.emitDelimiter(0)
 }
 
+func (r *DefaultReporter) didRunFd(report types.SpecReport) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	if !report.LeafNodeType.Is(types.NodeTypeIt) {
+		return
+	}
+
+	hierarchy := report.ContainerHierarchyTexts
+
+	// blank line when top-level container changes
+	if len(r.fdHierarchy) > 0 &&
+		(len(hierarchy) == 0 || hierarchy[0] != r.fdHierarchy[0]) {
+		fmt.Fprintln(r.writer)
+	}
+
+	// emit newly-diverged container lines
+	divergeAt := 0
+	for divergeAt < len(r.fdHierarchy) && divergeAt < len(hierarchy) &&
+		r.fdHierarchy[divergeAt] == hierarchy[divergeAt] {
+		divergeAt++
+	}
+	for i := divergeAt; i < len(hierarchy); i++ {
+		fmt.Fprintf(r.writer, "%s%s\n", strings.Repeat("  ", i), hierarchy[i])
+	}
+
+	// leaf label
+	depth := len(hierarchy)
+	indent := strings.Repeat("  ", depth)
+	label := report.LeafNodeText
+
+	switch report.State {
+	case types.SpecStateFailed, types.SpecStatePanicked:
+		label = fmt.Sprintf("%s (FAILED)", label)
+	case types.SpecStatePending:
+		label = fmt.Sprintf("%s (PENDING)", label)
+	case types.SpecStateSkipped:
+		label = fmt.Sprintf("%s (SKIPPED)", label)
+	}
+
+	color := r.highlightColorForState(report.State)
+	fmt.Fprintf(r.writer, "%s%s\n", indent, r.f(color+"%s{{/}}", label))
+	r.fdHierarchy = hierarchy
+}
+
 func (r *DefaultReporter) highlightColorForState(state types.SpecState) string {
 	switch state {
 	case types.SpecStatePassed:
@@ -392,13 +457,7 @@ func (r *DefaultReporter) emitTimeline(indent uint, report types.SpecReport, tim
 	for _, entry := range timeline {
 		tl := entry.GetTimelineLocation()
 
-		end := tl.Offset
-		if end > len(gw) {
-			end = len(gw)
-		}
-		if end < cursor {
-			end = cursor
-		}
+		end := max(min(tl.Offset, len(gw)), cursor)
 		if cursor < end && cursor <= len(gw) && end <= len(gw) {
 			r.emit(r.fi(indent, "%s", gw[cursor:end]))
 			cursor = end
@@ -423,7 +482,7 @@ func (r *DefaultReporter) emitTimeline(indent uint, report types.SpecReport, tim
 		case types.ReportEntry:
 			r.emitReportEntry(indent, x)
 		case types.ProgressReport:
-			r.emitProgressReport(indent, false, isVeryVerbose, x)
+			r.emitProgressReport(indent, isVeryVerbose, false, x)
 		case types.SpecEvent:
 			if isVeryVerbose || !x.IsOnlyVisibleAtVeryVerbose() || r.conf.ShowNodeEvents {
 				r.emitSpecEvent(indent, x, isVeryVerbose)
@@ -487,6 +546,12 @@ func (r *DefaultReporter) emitFailure(indent uint, state types.SpecState, failur
 }
 
 func (r *DefaultReporter) EmitProgressReport(report types.ProgressReport) {
+	if isWarning(report) {
+		r.emitDelimiter(1)
+		r.emitBlock(r.fi(1, report.Message))
+		r.emitDelimiter(1)
+		return
+	}
 	r.emitDelimiter(1)
 
 	if report.RunningInParallel {
@@ -495,6 +560,18 @@ func (r *DefaultReporter) EmitProgressReport(report types.ProgressReport) {
 	shouldEmitGW := report.RunningInParallel || r.conf.Verbosity().LT(types.VerbosityLevelVerbose)
 	r.emitProgressReport(1, shouldEmitGW, true, report)
 	r.emitDelimiter(1)
+}
+
+// isWarning is true of a report that Ginkgo emits to say something about the run, rather than to show where a node is
+func isWarning(report types.ProgressReport) bool {
+	return report.Message != "" && report.IsZero() && report.LeafNodeText == "" && len(report.Goroutines) == 0
+}
+
+func withoutWarnings(timeline types.Timeline) types.Timeline {
+	return slices.DeleteFunc(slices.Clone(timeline), func(entry types.TimelineEvent) bool {
+		report, ok := entry.(types.ProgressReport)
+		return ok && isWarning(report)
+	})
 }
 
 func (r *DefaultReporter) emitProgressReport(indent uint, emitGinkgoWriterOutput, emitGroup bool, report types.ProgressReport) {
@@ -533,6 +610,7 @@ func (r *DefaultReporter) emitProgressReport(indent uint, emitGinkgoWriterOutput
 		indent -= 1
 	}
 
+	// Emit only top-level groups because github logging cannot handle nested groups correctly.
 	if r.conf.GithubOutput && emitGroup {
 		r.emitBlock(r.fi(indent, "::group::Progress Report"))
 	}
